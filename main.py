@@ -14,7 +14,7 @@ import re
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-API_TOKEN = '8240517801:AAGfSi69jroo-jXK9Iaekn-ZVvPNL_QA6cs'
+API_TOKEN = '8240517801:AAGfSi69jroo-jXK9Iaekn-ZVvPNL_QA6cs'  # Токен бота от BotFather
 
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -27,10 +27,13 @@ class ChallengeStates(StatesGroup):
     waiting_generation = State()
     waiting_video_proof = State()
     profile_editing = State()
+    waiting_completion_proof = State()
+    # Новое состояние для изменения видео-хостинга в профиле
+    editing_video_hosting = State()
 
 
 def get_db_connection():
-    return sqlite3.connect('challenges.db')
+    return sqlite3.connect('challenges.db', timeout=30, check_same_thread=False)
 
 
 async def get_or_create_user(telegram_id, username):
@@ -47,8 +50,8 @@ async def get_or_create_user(telegram_id, username):
             return user[0]
 
         cursor.execute(
-            "INSERT INTO users (telegram_id, username) VALUES (?, ?)",
-            (telegram_id, username or 'Unknown')
+            "INSERT INTO users (telegram_id, username, rating, completed_challenges) VALUES (?, ?, ?, ?)",
+            (telegram_id, username or 'Unknown', 1000, 0)
         )
         conn.commit()
 
@@ -67,15 +70,19 @@ async def get_or_create_user(telegram_id, username):
 
 
 async def update_user_rating(user_id, change):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        "UPDATE users SET rating = rating + ?, completed_challenges = completed_challenges + 1 WHERE id = ?",
-        (change, user_id)
-    )
-    conn.commit()
-    conn.close()
-
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE users SET rating = rating + ?, completed_challenges = completed_challenges + 1 WHERE id = ?",
+                (change, user_id)
+            )
+            conn.commit()
+    except sqlite3.OperationalError as e:
+        logger.error(f"Ошибка при обновлении рейтинга: {e}")
+        # Можно добавить повторную попытку
+        await asyncio.sleep(0.1)
+        await update_user_rating(user_id, change)  # Рекурсивный повтор
 
 async def get_user_stats(telegram_id):
     conn = get_db_connection()
@@ -88,15 +95,56 @@ async def get_user_stats(telegram_id):
     return user
 
 
-async def save_completed_challenge(user_id, challenge_id, video_proof):
+async def save_completed_challenge(user_id, challenge_id, video_proof=None):
+    try:
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+
+            # Получаем сложность челленджа
+            challenge = cursor.execute(
+                "SELECT difficulty FROM challenges WHERE id = ?",
+                (challenge_id,)
+            ).fetchone()
+
+            rating_change = {
+                'easy': 10,
+                'medium': 25,
+                'hard': 50
+            }.get(challenge[0] if challenge else 'medium', 20)
+
+            cursor.execute(
+                """INSERT INTO completed_challenges 
+                (user_id, challenge_id, video_proof, status, rating_change) 
+                VALUES (?, ?, ?, ?, ?)""",
+                (user_id, challenge_id, video_proof, 'pending', rating_change)
+            )
+
+            # Обновляем рейтинг в той же транзакции
+            cursor.execute(
+                "UPDATE users SET rating = rating + ?, completed_challenges = completed_challenges + 1 WHERE id = ?",
+                (rating_change, user_id)
+            )
+
+            conn.commit()
+            return rating_change
+
+    except sqlite3.OperationalError as e:
+        logger.error(f"Ошибка при сохранении челленджа: {e}")
+        raise
+
+
+async def get_current_challenge_id(challenge_text):
+    """Получаем ID челленджа по тексту"""
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute(
-        "INSERT INTO completed_challenges (user_id, challenge_id, video_proof) VALUES (?, ?, ?)",
-        (user_id, challenge_id, video_proof)
-    )
-    conn.commit()
+
+    challenge = cursor.execute(
+        "SELECT id FROM challenges WHERE text = ? ORDER BY id DESC LIMIT 1",
+        (challenge_text,)
+    ).fetchone()
+
     conn.close()
+    return challenge[0] if challenge else None
 
 
 # Клавиатуры
@@ -120,6 +168,15 @@ def get_after_challenge_keyboard():
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
 
+def get_completion_keyboard():
+    """Клавиатура после выполнения челленджа"""
+    keyboard = [
+        [KeyboardButton(text="🎥 Прикрепить видео-подтверждение")],
+        [KeyboardButton(text="📝 Без подтверждения"), KeyboardButton(text="🏠 Главное меню")]
+    ]
+    return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
+
+
 def get_difficulty_keyboard():
     return ReplyKeyboardMarkup(
         keyboard=[
@@ -130,7 +187,6 @@ def get_difficulty_keyboard():
     )
 
 
-# Улучшенная генерация челленджей по жанрам
 def get_game_genre(game_name):
     """Определяем жанр игры по названию"""
     game_name_lower = game_name.lower()
@@ -200,7 +256,6 @@ def get_game_genre(game_name):
 def generate_smart_challenge(game_name, difficulty="medium"):
     genre = get_game_genre(game_name)
 
-    # Более 100+ челленджей по разным жанрам и сложностям
     challenges_by_genre = {
         'shooter': {
             'easy': [
@@ -522,6 +577,19 @@ def generate_smart_challenge(game_name, difficulty="medium"):
     return f"{difficulty_text[difficulty]}: {challenge}"
 
 
+def get_rank_by_rating(rating):
+    if rating < 1000:
+        return "Новичок 🎯"
+    elif rating < 1500:
+        return "Любитель ⭐"
+    elif rating < 2000:
+        return "Опытный игрок 🔥"
+    elif rating < 2500:
+        return "Эксперт 💪"
+    else:
+        return "Легенда 🏆"
+
+
 # Обработчики команд
 @dp.message(Command("start"))
 async def start(message: types.Message, state: FSMContext):
@@ -535,7 +603,7 @@ async def start(message: types.Message, state: FSMContext):
             "Я помогу тебе сделать твои игровые сессии еще интереснее с помощью случайных челленджей!\n\n"
             "📝 Новые возможности:\n"
             "• 👤 Создай свой профиль с рейтингом\n"
-            "• 🎮 Добавляй любые игры в базу\n" 
+            "• 🎮 Добавляй любые игры в базу\n"
             "• ✅ Отмечай выполненные челленджи\n"
             "• 📋 Смотри историю выполненных заданий\n"
             "• 📊 Следи за своей статистикой\n"
@@ -661,7 +729,7 @@ async def show_my_challenges(message: types.Message):
     user_id = await get_or_create_user(message.from_user.id, message.from_user.username)
 
     challenges = cursor.execute('''
-        SELECT c.text, cc.status, cc.completed_at 
+        SELECT c.text, cc.status, cc.completed_at, cc.video_proof, cc.rating_change
         FROM completed_challenges cc
         JOIN challenges c ON cc.challenge_id = c.id
         WHERE cc.user_id = ?
@@ -671,14 +739,23 @@ async def show_my_challenges(message: types.Message):
 
     if challenges:
         text = "📋 Ваши последние челленджи:\n\n"
-        for i, (challenge_text, status, completed_at) in enumerate(challenges, 1):
+        for i, (challenge_text, status, completed_at, video_proof, rating_change) in enumerate(challenges, 1):
             status_emoji = "✅" if status == "approved" else "⏳" if status == "pending" else "❌"
-            text += f"{i}. {challenge_text} {status_emoji}\n"
+
+            # Форматируем видео-подтверждение
+            video_info = ""
+            if video_proof and video_proof != 'none':
+                if video_proof.startswith(('http://', 'https://')):
+                    # Создаем кликабельную ссылку
+                    video_info = f"\n   🎥 [Смотреть видео]({video_proof})"
+                else:
+                    video_info = f"\n   🎥 {video_proof}"
+
+            text += f"{i}. {challenge_text} {status_emoji} (+{rating_change}){video_info}\n\n"
     else:
         text = "📋 У вас пока нет выполненных челленджей!"
 
-    await message.answer(text, reply_markup=get_main_menu_keyboard())
-
+    await message.answer(text, reply_markup=get_main_menu_keyboard(), parse_mode="Markdown")
 
 async def show_statistics(message: types.Message):
     user_id = await get_or_create_user(message.from_user.id, message.from_user.username)
@@ -697,19 +774,6 @@ async def show_statistics(message: types.Message):
         text = "Статистика не найдена!"
 
     await message.answer(text, reply_markup=get_main_menu_keyboard())
-
-
-def get_rank_by_rating(rating):
-    if rating < 1000:
-        return "Новичок 🎯"
-    elif rating < 1500:
-        return "Любитель ⭐"
-    elif rating < 2000:
-        return "Опытный игрок 🔥"
-    elif rating < 2500:
-        return "Эксперт 💪"
-    else:
-        return "Легенда 🏆"
 
 
 async def show_profile(message: types.Message, state: FSMContext):
@@ -845,107 +909,28 @@ async def generate_challenge(message: types.Message, state: FSMContext):
         )
 
         await message.answer(challenge_display, reply_markup=get_after_challenge_keyboard())
+        await state.update_data(current_challenge=challenge_text)
         await state.set_state(ChallengeStates.after_challenge)
-        await state.update_data(current_challenge_text=challenge_text)
 
     except Exception as e:
         await message.answer(f"Произошла ошибка: {str(e)}", reply_markup=get_main_menu_keyboard())
     finally:
         conn.close()
-
-
-@dp.message(ChallengeStates.adding_game)
-async def add_game_process(message: types.Message, state: FSMContext):
-    game_name = message.text.strip()
-
-    if len(game_name) < 2:
-        await message.answer("Название игры слишком короткое. Попробуй еще раз:")
-        return
-
-    if len(game_name) > 100:
-        await message.answer("Название игры слишком длинное. Попробуй еще раз:")
-        return
-
-    conn = get_db_connection()
-    cursor = conn.cursor()
-
-    try:
-        # Проверяем, существует ли уже игра
-        existing_game = cursor.execute(
-            "SELECT id FROM games WHERE LOWER(name) = LOWER(?)",
-            (game_name,)
-        ).fetchone()
-
-        if existing_game:
-            await message.answer(
-                f"Игра '{game_name}' уже есть в базе!",
-                reply_markup=get_main_menu_keyboard()
-            )
-            await state.clear()
-            return
-
-        # Добавляем игру
-        cursor.execute(
-            "INSERT INTO games (name, added_by, is_approved, source) VALUES (?, ?, ?, ?)",
-            (game_name, message.from_user.id, 1, 'manual')
-        )
-        conn.commit()
-
-        await message.answer(
-            f"✅ Игра '{game_name}' успешно добавлена!\n\n"
-            "Теперь ты можешь получать для нее челленджи!",
-            reply_markup=get_main_menu_keyboard()
-        )
-
-    except Exception as e:
-        await message.answer(f"Произошла ошибка: {str(e)}", reply_markup=get_main_menu_keyboard())
-    finally:
-        conn.close()
-        await state.clear()
-
-
-@dp.message(ChallengeStates.profile_editing)
-async def handle_profile_edit(message: types.Message, state: FSMContext):
-    if message.text == "✏️ Изменить видео-хостинг":
-        await message.answer("Введите ссылку на ваш видео-хостинг (YouTube, Twitch и т.д.):")
-        await state.set_state(ChallengeStates.waiting_video_proof)
-    elif message.text == "🏠 Главное меню":
-        await main_menu(message, state)
-
-
-@dp.message(ChallengeStates.waiting_video_proof)
-async def handle_video_hosting_input(message: types.Message, state: FSMContext):
-    # Простая валидация URL
-    if message.text.startswith(('http://', 'https://')):
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            "UPDATE users SET video_hosting = ? WHERE telegram_id = ?",
-            (message.text, message.from_user.id)
-        )
-        conn.commit()
-        conn.close()
-
-        await message.answer("✅ Видео-хостинг успешно обновлен!", reply_markup=get_main_menu_keyboard())
-        await state.clear()
-    else:
-        await message.answer("❌ Пожалуйста, введите корректную ссылку (начинается с http:// или https://)")
 
 
 @dp.message(ChallengeStates.after_challenge)
 async def after_challenge_handler(message: types.Message, state: FSMContext):
     if message.text == "✅ Выполнено":
-        await message.answer("🎉 Поздравляю с выполнением челленджа!", reply_markup=get_main_menu_keyboard())
-        await state.clear()
+        await message.answer(
+            "🎉 Отлично! Как хочешь подтвердить выполнение?",
+            reply_markup=get_completion_keyboard()
+        )
+        await state.set_state(ChallengeStates.waiting_completion_proof)
 
     elif message.text == "🔄 Новый челлендж":
         data = await state.get_data()
         game_name = data.get('selected_game')
-        await message.answer(
-            "⭐ Выбери уровень сложности:",
-            reply_markup=get_difficulty_keyboard()
-        )
-        await state.set_state(ChallengeStates.waiting_generation)
+        await generate_challenge_for_game(message, state, game_name)
 
     elif message.text == "🎮 Другая игра":
         await choose_game(message, state)
@@ -954,20 +939,291 @@ async def after_challenge_handler(message: types.Message, state: FSMContext):
         await main_menu(message, state)
 
 
-# Обработка необработанных сообщений
-@dp.message()
-async def handle_other_messages(message: types.Message, state: FSMContext):
-    current_state = await state.get_state()
+@dp.message(ChallengeStates.waiting_completion_proof)
+async def handle_completion_proof(message: types.Message, state: FSMContext):
+    if message.text == "🎥 Прикрепить видео-подтверждение":
+        await message.answer(
+            "📹 Отлично! Теперь введи ссылку на видео с подтверждением выполнения челленджа.\n\n"
+            "💡 Поддерживаемые платформы:\n"
+            "• YouTube\n• Twitch\n• VK Video\n• Rutube\n• Vimeo\n\n"
+            "Просто отправь ссылку в чат:",
+            reply_markup=ReplyKeyboardMarkup(
+                keyboard=[[KeyboardButton(text="🏠 Главное меню")]],
+                resize_keyboard=True
+            )
+        )
+        await state.set_state(ChallengeStates.waiting_video_proof)
 
-    if current_state is None:
-        await message.answer("Используй кнопки меню для навигации 👇", reply_markup=get_main_menu_keyboard())
+    elif message.text == "📝 Без подтверждения":
+        await complete_challenge_without_proof(message, state)
+
+    elif message.text == "🏠 Главное меню":
+        await main_menu(message, state)
+
+
+@dp.message(ChallengeStates.waiting_video_proof)
+async def handle_video_proof(message: types.Message, state: FSMContext):
+    if message.text == "🏠 Главное меню":
+        await main_menu(message, state)
+        return
+
+    # Проверяем, что это ссылка
+    url_pattern = re.compile(r'https?://(?:[-\w.]|(?:%[\da-fA-F]{2}))+')
+    if not url_pattern.match(message.text):
+        await message.answer(
+            "❌ Это не похоже на ссылку. Пожалуйста, введи корректную ссылку на видео:",
+            reply_markup=ReplyKeyboardMarkup(
+                keyboard=[[KeyboardButton(text="🏠 Главное меню")]],
+                resize_keyboard=True
+            )
+        )
+        return
+
+    # Сохраняем челлендж с видео-подтверждением
+    data = await state.get_data()
+    challenge_text = data.get('current_challenge')
+    game_name = data.get('selected_game')
+
+    user_id = await get_or_create_user(message.from_user.id, message.from_user.username)
+    challenge_id = await get_current_challenge_id(challenge_text)
+
+    if challenge_id:
+        try:
+            rating_change = await save_completed_challenge(
+                user_id, challenge_id, message.text
+            )
+
+            await message.answer(
+                f"✅ Челлендж выполнен!\n"
+                f"🎮 Игра: {game_name}\n"
+                f"🔥 Челлендж: {challenge_text}\n"
+                f"📹 Подтверждение: {message.text}\n"
+                f"🏆 +{rating_change} к рейтингу!\n\n"
+                f"Теперь твой рейтинг обновлен!",
+                reply_markup=get_main_menu_keyboard()
+            )
+            await state.clear()
+
+        except Exception as e:
+            await message.answer(
+                f"❌ Произошла ошибка при сохранении: {str(e)}",
+                reply_markup=get_main_menu_keyboard()
+            )
+            await state.clear()
     else:
-        await message.answer("Пожалуйста, заверши текущее действие или вернись в главное меню")
+        await message.answer(
+            "❌ Не удалось найти челлендж. Попробуй еще раз!",
+            reply_markup=get_main_menu_keyboard()
+        )
+        await state.clear()
 
 
-async def main():
-    await dp.start_polling(bot)
+async def complete_challenge_without_proof(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    challenge_text = data.get('current_challenge')
+    game_name = data.get('selected_game')
+
+    user_id = await get_or_create_user(message.from_user.id, message.from_user.username)
+    challenge_id = await get_current_challenge_id(challenge_text)
+
+    if challenge_id:
+        try:
+            rating_change = await save_completed_challenge(user_id, challenge_id, 'none')
+
+            await message.answer(
+                f"✅ Челлендж выполнен!\n"
+                f"🎮 Игра: {game_name}\n"
+                f"🔥 Челлендж: {challenge_text}\n"
+                f"🏆 +{rating_change} к рейтингу!\n\n"
+                f"Теперь твой рейтинг обновлен!",
+                reply_markup=get_main_menu_keyboard()
+            )
+            await state.clear()
+
+        except Exception as e:
+            await message.answer(
+                f"❌ Произошла ошибка при сохранении: {str(e)}",
+                reply_markup=get_main_menu_keyboard()
+            )
+            await state.clear()
+    else:
+        await message.answer(
+            "❌ Не удалось найти челлендж. Попробуй еще раз!",
+            reply_markup=get_main_menu_keyboard()
+        )
+        await state.clear()
+
+
+@dp.message(ChallengeStates.adding_game)
+async def add_game_process(message: types.Message, state: FSMContext):
+    game_name = message.text.strip()
+
+    if len(game_name) < 2:
+        await message.answer("❌ Название игры слишком короткое. Попробуй еще раз:")
+        return
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        # Проверяем, существует ли уже игра
+        existing_game = cursor.execute(
+            "SELECT name FROM games WHERE LOWER(name) = LOWER(?)",
+            (game_name,)
+        ).fetchone()
+
+        if existing_game:
+            await message.answer(
+                f"❌ Игра '{game_name}' уже есть в базе!",
+                reply_markup=get_main_menu_keyboard()
+            )
+            await state.clear()
+            return
+
+        # Добавляем игру
+        cursor.execute(
+            "INSERT INTO games (name, is_approved) VALUES (?, ?)",
+            (game_name, 1)
+        )
+        conn.commit()
+
+        await message.answer(
+            f"✅ Игра '{game_name}' успешно добавлена!",
+            reply_markup=get_main_menu_keyboard()
+        )
+        await state.clear()
+
+    except Exception as e:
+        await message.answer(
+            f"❌ Произошла ошибка при добавлении игры: {str(e)}",
+            reply_markup=get_main_menu_keyboard()
+        )
+        await state.clear()
+    finally:
+        conn.close()
+
+
+@dp.message(ChallengeStates.profile_editing)
+async def handle_profile_editing(message: types.Message, state: FSMContext):
+    if message.text == "✏️ Изменить видео-хостинг":
+        await message.answer(
+            "🎥 Выбери или введи свой видео-хостинг для подтверждений:\n\n"
+            "Доступные варианты:\n"
+            "• YouTube\n• Twitch\n• VK Video\n• Rutube\n• Vimeo\n• Другой\n\n"
+            "Введи название платформы:",
+            reply_markup=ReplyKeyboardMarkup(
+                keyboard=[
+                    [KeyboardButton(text="YouTube"), KeyboardButton(text="Twitch")],
+                    [KeyboardButton(text="VK Video"), KeyboardButton(text="Rutube")],
+                    [KeyboardButton(text="Vimeo"), KeyboardButton(text="Другой")],
+                    [KeyboardButton(text="🏠 Главное меню")]
+                ],
+                resize_keyboard=True
+            )
+        )
+        await state.set_state(ChallengeStates.editing_video_hosting)
+
+    elif message.text == "🏠 Главное меню":
+        await main_menu(message, state)
+
+
+@dp.message(ChallengeStates.editing_video_hosting)
+async def handle_video_hosting_change(message: types.Message, state: FSMContext):
+    if message.text == "🏠 Главное меню":
+        await main_menu(message, state)
+        return
+
+    video_hosting = message.text.strip()
+
+    try:
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute(
+            "UPDATE users SET video_hosting = ? WHERE telegram_id = ?",
+            (video_hosting, message.from_user.id)
+        )
+        conn.commit()
+
+        await message.answer(
+            f"✅ Видео-хостинг изменен на: {video_hosting}",
+            reply_markup=get_main_menu_keyboard()
+        )
+        await state.clear()
+
+    except Exception as e:
+        await message.answer(
+            f"❌ Ошибка при изменении видео-хостинга: {str(e)}",
+            reply_markup=get_main_menu_keyboard()
+        )
+        await state.clear()
+    finally:
+        conn.close()
+
+
+async def generate_challenge_for_game(message: types.Message, state: FSMContext, game_name: str):
+    await message.answer(
+        "⭐ Выбери уровень сложности:",
+        reply_markup=get_difficulty_keyboard()
+    )
+    await state.update_data(selected_game=game_name)
+    await state.set_state(ChallengeStates.waiting_generation)
 
 
 if __name__ == '__main__':
-    asyncio.run(main())
+    # Инициализация базы данных
+    conn = sqlite3.connect('challenges.db', check_same_thread=False)
+    cursor = conn.cursor()
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            telegram_id INTEGER UNIQUE NOT NULL,
+            username TEXT,
+            rating INTEGER DEFAULT 1000,
+            completed_challenges INTEGER DEFAULT 0,
+            video_hosting TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS games (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            is_approved BOOLEAN DEFAULT 1,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS challenges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            game_id INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            difficulty TEXT DEFAULT 'medium',
+            generated_by_ai BOOLEAN DEFAULT 0,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (game_id) REFERENCES games (id)
+        )
+    ''')
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS completed_challenges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            challenge_id INTEGER NOT NULL,
+            video_proof TEXT,
+            status TEXT DEFAULT 'pending',
+            rating_change INTEGER DEFAULT 20,
+            completed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users (id),
+            FOREIGN KEY (challenge_id) REFERENCES challenges (id)
+        )
+    ''')
+
+    conn.commit()
+    conn.close()
+
+    print("Бот запущен...")
+    asyncio.run(dp.start_polling(bot))
