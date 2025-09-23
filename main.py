@@ -14,7 +14,7 @@ import re
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-API_TOKEN = '8342385191:AAHLOl0enXtmwB973-X1YW4eYntdry_1b6o'
+API_TOKEN = '8240517801:AAGfSi69jroo-jXK9Iaekn-ZVvPNL_QA6cs'
 
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
